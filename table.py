@@ -1,0 +1,5 @@
+i=int(input("give i: "))
+j=int(input("give j: "))
+for i in range(1,6):
+ for i in range(1,11):
+    print(f"{i}*{j}={i*j}")
