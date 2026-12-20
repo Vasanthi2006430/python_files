@@ -1,10 +1,11 @@
 from datetime import date
+import json
 from pathlib import Path
 import re
 
 from PyPDF2 import PdfReader
 
-from ai import ask_gemini
+from ai import ask_gemini, is_ai_error
 
 
 VALID_SOURCES = {"text", "receipt", "tool"}
@@ -99,7 +100,12 @@ def chat_with_expensewise(session_id: str, message: str) -> str:
 
     add_chat_message(clean_session_id, "user", cleaned_message)
     context = build_rag_context(cleaned_message)
-    reply = ask_gemini(cleaned_message, context)
+    today_context = f"Today's date: {date.today().isoformat()}"
+    if context:
+        context = f"{today_context}\n\n{context}"
+    else:
+        context = today_context
+    reply = ask_gemini(cleaned_message, context, create_expense)
     add_chat_message(clean_session_id, "assistant", reply)
     return reply
 
@@ -131,10 +137,14 @@ def validate_expense(
     if clean_amount <= 0:
         raise ValueError("Amount must be greater than 0.")
 
+    if not isinstance(category, str):
+        raise ValueError("Category must be text.")
     clean_category = category.strip()
     if not clean_category or len(clean_category) > 30:
         raise ValueError("Category must be 1 to 30 characters.")
 
+    if not isinstance(description, str):
+        raise ValueError("Description must be text.")
     clean_description = description.strip()
     if not clean_description or len(clean_description) > 120:
         raise ValueError("Description must be 1 to 120 characters.")
@@ -144,7 +154,7 @@ def validate_expense(
     except (TypeError, ValueError) as error:
         raise ValueError("Expense date must use YYYY-MM-DD.") from error
 
-    if source not in VALID_SOURCES:
+    if not isinstance(source, str) or source not in VALID_SOURCES:
         raise ValueError("Source must be text, receipt, or tool.")
 
     return {
@@ -154,6 +164,86 @@ def validate_expense(
         "expense_date": parsed_date.isoformat(),
         "source": source,
     }
+
+
+def create_expense(
+    amount: float,
+    category: str,
+    description: str,
+    expense_date: str,
+    source: str,
+) -> dict:
+    """Validate and insert one expense through the database module."""
+    try:
+        clean_expense = validate_expense(
+            amount,
+            category,
+            description,
+            expense_date,
+            source,
+        )
+    except ValueError as error:
+        return {"success": False, "error": str(error)}
+
+    from db import add_expense
+
+    expense_id = add_expense(
+        clean_expense["amount"],
+        clean_expense["category"],
+        clean_expense["description"],
+        clean_expense["expense_date"],
+        clean_expense["source"],
+    )
+    return {
+        "success": True,
+        "expense_id": expense_id,
+        "message": "Expense created",
+    }
+
+
+def extract_receipt_fields(receipt_bytes: bytes, mime_type: str) -> dict:
+    """Ask Gemini to extract editable fields from a receipt image."""
+    if mime_type not in {"image/jpeg", "image/png"}:
+        return {"success": False, "error": "Upload a JPG or PNG receipt."}
+    if not receipt_bytes:
+        return {"success": False, "error": "The receipt image is empty."}
+
+    prompt = (
+        "Extract this sample receipt into JSON only. Return keys amount, "
+        "category, description, and expense_date. Use a positive number for "
+        "amount, a short category, a short description, and YYYY-MM-DD date. "
+        "If a field is not clear, return an empty string for that field."
+    )
+    reply = ask_gemini(
+        prompt,
+        context=f"Today's date: {date.today().isoformat()}",
+        image_bytes=receipt_bytes,
+        mime_type=mime_type,
+    )
+    if is_ai_error(reply):
+        return {"success": False, "error": reply}
+
+    try:
+        clean_reply = reply.strip()
+        if clean_reply.startswith("```"):
+            clean_reply = clean_reply.split("```")[1]
+            if clean_reply.startswith("json"):
+                clean_reply = clean_reply[4:]
+        fields = json.loads(clean_reply)
+        clean_expense = validate_expense(
+            fields.get("amount"),
+            fields.get("category", ""),
+            fields.get("description", ""),
+            fields.get("expense_date", ""),
+            "receipt",
+        )
+    except (json.JSONDecodeError, AttributeError, ValueError):
+        return {
+            "success": False,
+            "error": "The receipt could not be read. Edit the fields manually.",
+        }
+
+    return {"success": True, "fields": clean_expense}
 
 
 def get_dashboard_data(month: str) -> dict:

@@ -1,0 +1,6 @@
+streamlit>=1.30
+openai
+python-dotenv
+fastapi
+uvicorn
+PyPDF2
